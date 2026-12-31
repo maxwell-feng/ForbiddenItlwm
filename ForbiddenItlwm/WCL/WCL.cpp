@@ -1086,6 +1086,16 @@ bool AirportItlwmSkywalkInterface::wclLqmPostAllowed(int32_t rssi)
     return true;
 }
 
+// laobamac/itlwm #55: firmware reports 0 until its statistics are ready. Fall back to a
+// nominal -95 dBm noise floor (and normalize the sign of positive readings) so the LQM
+// snapshot carries a valid SNR instead of leaving snr/noise at 0.
+static int16_t lqmNoiseFloor(int16_t noise)
+{
+    if (noise == 0)
+        return -95;
+    return noise < 0 ? noise : static_cast<int16_t>(-noise);
+}
+
 void AirportItlwmSkywalkInterface::wclPostLinkQuality()
 {
     if (wclStopping || !portAuthorized || !instance)
@@ -1107,6 +1117,11 @@ void AirportItlwmSkywalkInterface::wclPostLinkQuality()
     AirportWCL::LqmBeaconUpdate update = {};
     update.rssiValid = 1;
     update.rssi = rssi.aggregate_rssi;
+#if __IO80211_TARGET == __MAC_26_0
+    if (fHalService && fHalService->getDriverInfo())
+        AirportWCL::setBeaconRadio(update, rssi.aggregate_rssi,
+            lqmNoiseFloor(fHalService->getDriverInfo()->getBSSNoise()));
+#endif
     if (!wclLqmPostAllowed(rssi.aggregate_rssi))
         return;
     wclPost(AirportWCL::LqmUpdate, &update, sizeof(update), true);
@@ -1279,13 +1294,11 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                             update.rssiValid = 1;
                             update.rssi = rssi.aggregate_rssi;
 #if __IO80211_TARGET == __MAC_26_0
-                            // Zero means no measurement; do not invent a noise floor.
-                            if (fHalService && fHalService->getDriverInfo()) {
-                                int16_t noise = fHalService->getDriverInfo()->getBSSNoise();
-                                if (noise > 0)
-                                    noise = -noise;
-                                AirportWCL::setBeaconRadio(update, rssi.aggregate_rssi, noise);
-                            }
+                            // laobamac/itlwm #55: a zero reading means no measurement yet;
+                            // report the nominal -95 dBm floor so SNR is not left at 0.
+                            if (fHalService && fHalService->getDriverInfo())
+                                AirportWCL::setBeaconRadio(update, rssi.aggregate_rssi,
+                                    lqmNoiseFloor(fHalService->getDriverInfo()->getBSSNoise()));
 #endif
                         }
                         wclPost(AirportWCL::LqmUpdate,
